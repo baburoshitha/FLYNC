@@ -9,8 +9,10 @@ from approvaltests import verify
 
 from flync.core.utils import yaml_io
 from flync.model import FLYNCModel
+from flync.model.flync_4_communication.flync_channels import FLYNCChannelConfig
 from flync.model.flync_4_ecu.controller import Controller
 from flync.model.flync_4_ecu.ecu import ECU
+from flync.model.flync_4_signal.pdu import StandardPDU
 from flync.sdk.context.diagnostics_result import DiagnosticsResult
 from flync.sdk.context.workspace_config import (
     DEFAULT_EXTENSION,
@@ -69,6 +71,41 @@ TEST_OBJECTS_PATHS = [
     "ecus.zonal_platform2.controllers.z2_controller1.ethernet_interfaces.z2_c1_iface1",
     "ecus.zonal_platform2.controllers.z2_controller2.ethernet_interfaces.z2_c2_iface1",
 ]
+
+
+@pytest.mark.parametrize("extension", [".flync.yaml", ".flync.yml", ".yaml"])
+def test_validate_external_node_with_only_dotted_files(tmp_path: Path, extension: str) -> None:
+    configuration = WorkspaceConfiguration(
+        root_model=FLYNCChannelConfig,
+        map_objects=False,
+        flync_file_extension=extension,
+        allowed_extensions={extension},
+        migration_mode="off",
+    )
+    source = FLYNCChannelConfig(pdus=[StandardPDU(name="network.v1_Status", length=8)])
+    writer = FLYNCWorkspace("writer", tmp_path, configuration)
+    writer.load_flync_model(source)
+
+    result = validate_external_node(FLYNCChannelConfig, tmp_path, configuration)
+
+    assert result.state == WorkspaceState.VALID
+    assert result.errors == {}
+    assert result.workspace is not None
+    assert result.model.model_dump() == source.model_dump()
+
+
+@pytest.mark.parametrize("filename", [None, "network.v1.flync.yaml.backup", "network.v1.dbc"])
+def test_validate_external_node_without_supported_files_is_empty(tmp_path: Path, filename: str | None) -> None:
+    if filename is not None:
+        (tmp_path / filename).write_text("name: network.v1\n", encoding="utf-8")
+    configuration = WorkspaceConfiguration(map_objects=False, migration_mode="off")
+
+    result = validate_external_node(FLYNCChannelConfig, tmp_path, configuration)
+
+    assert result.state == WorkspaceState.EMPTY
+    assert result.errors == {}
+    assert result.model is None
+    assert result.workspace is None
 
 
 def test_workspace_validator_api(get_flync_example_path):

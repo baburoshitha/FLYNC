@@ -40,6 +40,8 @@ def load_dbc_files(root_folder, report: ConverterReport = INACTIVE_REPORT) -> Li
     root = Path(root_folder)
     logger.debug("Scanning for DBC files under: %s", root_folder)
 
+    if not root.exists():
+        raise FileNotFoundError(root)
     if root.is_file():
         candidates = [root]
     else:
@@ -48,6 +50,7 @@ def load_dbc_files(root_folder, report: ConverterReport = INACTIVE_REPORT) -> Li
     strict_fallback_files: List[Path] = []
     for dbc_file in candidates:
         logger.debug("Loading DBC file: %s", dbc_file)
+        source_bytes = dbc_file.read_bytes()
         try:
             tmp = cast(Database, cantools.database.load_file(dbc_file))
         except Exception:
@@ -57,6 +60,9 @@ def load_dbc_files(root_folder, report: ConverterReport = INACTIVE_REPORT) -> Li
             logger.warning("Strict load failed for %s, retrying non-strict (J1939 overlapping signals?)", dbc_file)
             tmp = cast(Database, cantools.database.load_file(dbc_file, strict=False))
             strict_fallback_files.append(dbc_file)
+        if dbc_file.read_bytes() != source_bytes:
+            raise OSError(f"DBC source changed while loading: {dbc_file}")
+        setattr(tmp, "_flync_dbc_source", source_bytes)
         logger.info("Loaded %s: %d message(s), %d node(s)", dbc_file, len(tmp.messages), len(tmp.nodes))
         dbc_files.append((tmp, dbc_file))
 

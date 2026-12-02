@@ -17,7 +17,7 @@ logger = logging.getLogger(__name__)
 
 #: Config fields never exposed as options: ``config_path`` comes from
 #: ``--source`` / ``--output`` and ``version`` is managed by the stored file.
-_SKIPPED_FIELDS = frozenset({"config_path", "version"})
+_SKIPPED_FIELDS = frozenset({"config_path", "version", "overwrite"})
 
 #: Parameter prefix of the source converter options.
 SRC_PREFIX = "src_"

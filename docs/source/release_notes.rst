@@ -13,6 +13,20 @@ Release Notes
 Release 0.16
 ------------
 
+DBC conversion fidelity and verified workspace publication
+'''''''''''''''''''''''''''''''''''''''''''''''''''''''''''
+
+DBC conversion preserves dotted PDU names and Motorola multiplexed signal positions. Original DBC bytes,
+SHA-256 provenance, parsed attributes, receiver relationships and node comments are retained in metadata
+extensions; OEM CRC/counter, invalid-value, receiver-timeout and conditional-timing semantics remain
+archival-only. Positive unconditional cyclic intervals are mapped to native frame timing, while unsupported
+multiplexing and J1939 participant combinations fail before producing an incomplete model.
+
+Native FLYNC output is staged, independently reloaded and compared with its source model before publication.
+Existing destinations are rejected by default; an explicit overwrite option replaces directory contents,
+while files and symlink destinations are always rejected. An absent, empty, or `.flync/`-only directory is
+accepted. No workspace schema migration is required for the source archive.
+
 Incremental reloads rebuild the model's wiring
 ''''''''''''''''''''''''''''''''''''''''''''''
 

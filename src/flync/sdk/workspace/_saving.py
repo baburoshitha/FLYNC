@@ -35,6 +35,13 @@ from .document import Document
 logger = logging.getLogger(__name__)
 
 
+def _external_name(name: str) -> str:
+    """Reject names that cannot round-trip as one visible workspace entry."""
+    if not isinstance(name, str) or not name or name.startswith(".") or any(char in name for char in ("/", chr(92), ":", chr(0))):
+        raise ValueError(f"Duplicate or unsafe external name: {name!r}")
+    return name
+
+
 def _migration_pending(configuration: WorkspaceConfiguration) -> bool:
     """Whether the recorded version still needs a schema migration, or is too old to have one."""
     from flync.core.version_migrators.engine import MigrationEngine, WorkspaceMigrationState
@@ -131,7 +138,9 @@ class _WorkspaceSaving(_WorkspaceIncremental):
             return
         if not self.workspace_root:
             raise ValueError("Unable to save contents in a workspace, the workspace root is not defined.")
-        uri = self.workspace_root / file_path.with_suffix(self.configuration.flync_file_extension)
+        uri = self.workspace_root / file_path.parent / (file_path.name + self.configuration.flync_file_extension)
+        if not uri.resolve().is_relative_to(self.workspace_root.resolve()):
+            raise ValueError(f"Output path escapes the workspace: {file_path}")
         doc = Document(uri, content, self.configuration.map_objects)
         self.documents[str(uri)] = doc
         self.generate_configs(uri)
@@ -212,7 +221,7 @@ class _WorkspaceSaving(_WorkspaceIncremental):
         if isinstance(flync_attribute, list):
             self.__handle_load_external_types_list(flync_attribute, external, next_path, field_name, namespaced)
         elif isinstance(flync_attribute, dict):
-            self.__handle_load_external_types_dict(flync_attribute, external, next_path)
+            self.__handle_load_external_types_dict(flync_attribute, external, next_path, field_name)
         elif isinstance(flync_attribute, FLYNCBaseModel):
             if OutputStrategy.SINGLE_FILE in external.output_structure and OutputStrategy.OMMIT_ROOT not in external.output_structure:
                 content = self.__get_model_content(flync_attribute, next_path)
@@ -247,20 +256,28 @@ class _WorkspaceSaving(_WorkspaceIncremental):
         """
 
         list_content = []
+        names = set()
         for attr in flync_attribute:
             if OutputStrategy.SINGLE_FILE in external.output_structure:
                 list_content.append(self.__get_model_content(attr, next_path))
             elif namespaced is not None:
                 segments, own_name = split_qualified_name(get_name(attr, namespaced.name_key), namespaced)
+                segments = [_external_name(segment) for segment in segments]
+                own_name = _external_name(own_name)
+                name = (*segments, own_name)
+                if name in names:
+                    raise ValueError(f"Duplicate or unsafe external name: {'/'.join(name)!r}")
+                names.add(name)
                 self.load_flync_model(
                     attr.model_copy(update={namespaced.name_key: own_name}),
-                    next_path.joinpath(*segments, own_name),
+                    next_path.joinpath(*name),
                 )
             else:
-                self.load_flync_model(
-                    attr,
-                    next_path / get_name(attr, self.__get_field_filename(attr)),
-                )
+                name = _external_name(get_name(attr, self.__get_field_filename(attr)))
+                if name in names:
+                    raise ValueError(f"Duplicate or unsafe external name: {name!r}")
+                names.add(name)
+                self.load_flync_model(attr, next_path / name)
         if len(list_content) != 0:
             if OutputStrategy.SINGLE_FILE in external.output_structure and OutputStrategy.OMMIT_ROOT in external.output_structure:
                 # The single file holds the bare list (the root key is omitted) - write it as-is.
@@ -268,7 +285,7 @@ class _WorkspaceSaving(_WorkspaceIncremental):
             else:
                 self.__save_content_to_file(next_path, {field_name: list_content})
 
-    def __handle_load_external_types_dict(self, flync_attribute: dict, external: External, next_path: Path):
+    def __handle_load_external_types_dict(self, flync_attribute: dict, external: External, next_path: Path, field_name: str):
         """
         Save a dict of external model instances to their output locations.
 
@@ -282,11 +299,19 @@ class _WorkspaceSaving(_WorkspaceIncremental):
         """
 
         dict_content = {}
+        names = set()
         for attr_name, attr_value in flync_attribute.items():
-            if external.output_structure == OutputStrategy.SINGLE_FILE:
-                dict_content[attr_name] = self.__get_model_content(attr_value, next_path)
+            name = _external_name(attr_name)
+            if name in names:
+                raise ValueError(f"Duplicate or unsafe external name: {name!r}")
+            names.add(name)
+            if OutputStrategy.SINGLE_FILE in external.output_structure:
+                dict_content[name] = self.__get_model_content(attr_value, next_path)
             else:
-                self.load_flync_model(attr_value, next_path / attr_name)
+                self.load_flync_model(attr_value, next_path / name)
+        if dict_content:
+            content = dict_content if OutputStrategy.OMMIT_ROOT in external.output_structure else {field_name: dict_content}
+            self.__save_content_to_file(next_path, content)
 
     @staticmethod
     def __get_field_filename(model: FLYNCBaseModel):

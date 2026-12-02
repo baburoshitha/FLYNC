@@ -129,7 +129,9 @@ def validate_external_node(
     except Exception as ex:
         logger.exception("Encountered issue while validating node %s: %s", node_path, ex)
         return DiagnosticsResult(state=WorkspaceState.BROKEN, errors=errors, model=model, workspace=ws)
-    if node_path.is_dir() and not any(p.is_file() and "".join(p.suffixes) in workspace_config.allowed_extensions for p in node_path.rglob("*")):
+    if node_path.is_dir() and not any(
+        p.is_file() and any(p.name.endswith(extension) for extension in workspace_config.allowed_extensions) for p in node_path.rglob("*")
+    ):
         return DiagnosticsResult(state=WorkspaceState.EMPTY, errors=errors, model=model, workspace=ws)
     try:
         ws = FLYNCWorkspace.safe_load_workspace(

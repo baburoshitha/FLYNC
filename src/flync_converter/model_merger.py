@@ -21,7 +21,10 @@ tell a set from a sequence, so it keeps one source's list whole.
 
 from __future__ import annotations
 
+import base64
 import enum
+import hashlib
+import json
 import logging
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
@@ -164,7 +167,9 @@ class _Merge:
 
     def _value(self, current: Any, incoming: Any, path: tuple[str, ...], source: Path | str) -> Any:
         """Return the merge of two values found at the same path."""
-        if current == incoming:
+        if len(path) >= 2 and path[-2] == "extensions" and path[-1] in ("dbc.source_archive", "dbc.node_comments"):
+            merged = self._archive(current, incoming, path[-1])
+        elif current == incoming:
             merged = current
         elif isinstance(current, dict) and isinstance(incoming, Mapping):
             self.mapping(current, incoming, path, source)
@@ -174,6 +179,36 @@ class _Merge:
         else:
             merged = self._resolve(current, incoming, path, source)
         return merged
+
+    @staticmethod
+    def _archive(current: Any, incoming: Any, key: str) -> str:
+        """Union known DBC provenance collections independently of scalar conflict policy."""
+        field = "sources" if key == "dbc.source_archive" else "comments"
+        entries = []
+        for value in (current, incoming):
+            try:
+                document = json.loads(value)
+            except (TypeError, json.JSONDecodeError) as exc:
+                raise ValueError(f"Unsupported or invalid {key} archive") from exc
+            if not isinstance(document, dict) or document.get("version") != 1 or not isinstance(document.get(field), list):
+                raise ValueError(f"Unsupported or invalid {key} archive")
+            for entry in document[field]:
+                if not isinstance(entry, dict):
+                    raise ValueError(f"Invalid {key} archive entry")
+                if field == "sources":
+                    if not isinstance(entry.get("source_base64"), str) or not isinstance(entry.get("sha256"), str):
+                        raise ValueError("Invalid DBC source archive integrity fields")
+                    try:
+                        raw = base64.b64decode(entry["source_base64"], validate=True)
+                    except (ValueError, TypeError) as exc:
+                        raise ValueError("Invalid DBC source archive Base64") from exc
+                    if hashlib.sha256(raw).hexdigest() != entry["sha256"]:
+                        raise ValueError("DBC source archive integrity check failed")
+                elif not isinstance(entry.get("filename"), str) or not isinstance(entry.get("comment"), str):
+                    raise ValueError("Invalid DBC node comment archive entry")
+                if entry not in entries:
+                    entries.append(entry)
+        return json.dumps({"version": 1, field: entries}, ensure_ascii=True)
 
     def _list(self, current: list[Any], incoming: list[Any], path: tuple[str, ...], source: Path | str) -> list[Any]:
         """Merge two different lists: by identity when both are identified by one key, else as one conflicting value."""

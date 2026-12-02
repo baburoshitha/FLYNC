@@ -299,11 +299,11 @@ class Converter:
 
     @staticmethod
     def _write(converter: BaseConverter, model: FLYNCModel) -> None:
-        """Store the configuration of an output unless ``persist_config`` is off, then write the model to it."""
+        """Encode the model before persisting converter settings at its destination."""
+        converter.encode(model)
         config = _config_of(converter)
         if config.persist_config:
             config.to_yaml_file(converter_config_file(config.config_path, converter.name))
-        converter.encode(model)
 
     @staticmethod
     def _configured(endpoint: ConversionSource | ConversionOutput, *, side: str) -> BaseConverter:

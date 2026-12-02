@@ -153,8 +153,13 @@ def test_dbc_decode_reports_what_flync_cannot_represent(tmp_path):
     assert report.as_mapping() == {
         "skipped": [
             {"item": "Bus.Baudrate", "reason": "123456 is not an allowed FLYNC rate, 500000 used instead"},
-            {"item": "Bus.Msg.Mode.value_table", "reason": "entries [7] outside the bit range [0, 3]"},
             {"item": "nodes.IDLE", "reason": "declared in BU_ but sends and receives no message"},
+        ],
+        "unsupported": [
+            {
+                "item": "Bus.Msg.Mode.value_table",
+                "reason": "archival-only: entries [7] outside the bit range [0, 3]; not mapped or reinterpreted",
+            }
         ],
         "custom": {"input_files": [dbc]},
     }
@@ -166,7 +171,9 @@ def test_dbc_value_table_of_bytearray_signal_is_unsupported():
     report = ConverterReport()
 
     assert _in_range_choices(signal, SignalDataType.BYTEARRAY, report, "Bus.Msg.Blob") is None
-    assert report.as_mapping() == {"unsupported": [{"item": "Bus.Msg.Blob.value_table", "reason": "bytearray signals have no value table in FLYNC"}]}
+    assert report.as_mapping() == {
+        "unsupported": [{"item": "Bus.Msg.Blob.value_table", "reason": "archival-only: bytearray signals have no native value table in FLYNC"}]
+    }
 
 
 def test_dbc_encode_reports_non_can_content_and_output_files(tmp_path, flync_object):
@@ -209,7 +216,8 @@ def test_dbc_converter_writes_its_report(tmp_path):
 
     folder = reports_root(source_path) / "dbc"
     written = yaml_io.safe_load((folder / "report.yaml").read_text(encoding="utf-8"))
-    assert [entry["item"] for entry in written["skipped"]] == ["Bus.Baudrate", "Bus.Msg.Mode.value_table", "nodes.IDLE"]
+    assert [entry["item"] for entry in written["skipped"]] == ["Bus.Baudrate", "nodes.IDLE"]
+    assert [entry["item"] for entry in written["unsupported"]] == ["Bus.Msg.Mode.value_table"]
     assert "Value table entries for signal 'Mode'" in (folder / "logs.txt").read_text(encoding="utf-8")
 
 

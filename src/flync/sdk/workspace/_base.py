@@ -286,31 +286,32 @@ class _WorkspaceBase(object):
             path (PathType): The path to check.
 
         Returns:
-            bool: ``True`` if the path's combined suffixes are in :attr:`~WorkspaceConfiguration.allowed_extensions`.
+            bool: ``True`` if the filename ends with an extension in :attr:`~WorkspaceConfiguration.allowed_extensions`.
         """
 
         if not isinstance(path, Path):
             path = Path(path)
-        return "".join(path.suffixes) in self.configuration.allowed_extensions
+        return any(path.name.endswith(extension) for extension in self.configuration.allowed_extensions)
 
     def name_form_file(self, file_name: str | Path) -> str:
         """
-        Strip all recognized FLYNC file extensions from a filename.
+        Strip one recognized terminal FLYNC file extension from a filename.
 
-        Iterates over every extension in :attr:`~flync.sdk.context.workspace_config.WorkspaceConfiguration.allowed_extensions`
-        and removes it as a suffix, leaving the bare stem. If a :class:`pathlib.Path` is passed, only its ``name`` component is used.
+        Removes the longest matching extension, preserving dots and embedded extensions in the logical name.
+        If a :class:`pathlib.Path` is passed, only its ``name`` component is used.
 
         Args:
             file_name (str | Path): The filename or path to strip.
 
         Returns:
-            str: The filename with all FLYNC extensions removed (e.g. ``"my_ecu.flync.yaml"`` → ``"my_ecu"``).
+            str: The filename with its terminal FLYNC extension removed (e.g. ``"my_ecu.flync.yaml"`` → ``"my_ecu"``).
         """
 
         if isinstance(file_name, Path):
             file_name = file_name.name
-        for extension in self.configuration.allowed_extensions:
-            file_name = file_name.replace(extension, "")
+        for extension in sorted(self.configuration.allowed_extensions, key=len, reverse=True):
+            if file_name.endswith(extension):
+                return file_name.removesuffix(extension)
         return file_name
 
     def fill_path_from_object(self, model_object: FLYNCBaseModel, object_path: str) -> str:
