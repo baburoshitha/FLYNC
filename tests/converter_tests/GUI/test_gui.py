@@ -18,7 +18,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 PySide6 = pytest.importorskip("PySide6", reason="PySide6 not installed")
 
-from PySide6.QtWidgets import QApplication, QComboBox, QPushButton  # noqa: E402
+from PySide6.QtWidgets import QApplication, QCheckBox, QComboBox, QPushButton  # noqa: E402
 
 from flync_converter.base import ConverterConfig  # noqa: E402
 from flync_converter.base.base_converter import BaseConverter  # noqa: E402
@@ -275,6 +275,25 @@ def test_panel_read_config_returns_instance(qapp_instance, fake_registry):
     panel._field_widgets["config_path"].setText("/some/path")
     cfg = panel.read_config()
     assert isinstance(cfg, ConverterConfig)
+
+
+def test_panel_overwrite_only_for_directory_destination(qapp_instance):
+    """Overwrite is offered only for directory destinations and is read as a bool."""
+    registry = {"flync": _FakeFLYNCConverter(), "json": _FakeJSONConverter()}
+    with patch(_PANEL_REGISTRY, registry), patch(_UTILS_REGISTRY, registry):
+        source = ConverterPanel("Source 1", default="flync")
+        destination = ConverterPanel("Destination", default="flync")
+        file_destination = ConverterPanel("Destination", default="json")
+
+    assert "overwrite" not in source._field_widgets
+    assert "overwrite" not in file_destination._field_widgets
+    destination._field_widgets["config_path"].setText("/some/directory")
+    overwrite = destination._field_widgets["overwrite"]
+    assert isinstance(overwrite, QCheckBox)
+    assert not overwrite.isChecked()
+    assert destination.read_config().overwrite is False
+    overwrite.setChecked(True)
+    assert destination.read_config().overwrite is True
 
 
 def _structured_registry():

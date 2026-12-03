@@ -149,9 +149,10 @@ def convert_interactive(ctx, no_preview):
 )
 @click.option("--fail-fast", is_flag=True, default=False, help="Stop at the first destination that fails.")
 @click.option("--dry-run", is_flag=True, default=False, help="Check the conversion and print its preview, without converting.")
+@click.option("--overwrite", is_flag=True, default=False, help="Overwrite an existing FLYNC destination workspace.")
 @_no_preview_option
 @click.pass_context
-def convert(ctx, **kwargs):
+def convert(ctx, overwrite, **kwargs):
     """Convert one or many sources to one or many destinations.
 
     \b
@@ -239,7 +240,7 @@ def _parsed_endpoint(ctx: click.Context, role: str, path: str, converter_type: s
 
 @convert.result_callback()
 @click.pass_context
-def _run_convert(ctx, parsed: list[_ParsedEndpoint], on_conflict, fail_fast, dry_run, no_preview, **kwargs):
+def _run_convert(ctx, parsed: list[_ParsedEndpoint], on_conflict, fail_fast, dry_run, no_preview, overwrite=False, **kwargs):
     """Run the conversion described by the ``source`` / ``destination`` subcommands or by the flat form."""
     flat = _flat_options_given(ctx)
     if flat and parsed:
@@ -251,7 +252,7 @@ def _run_convert(ctx, parsed: list[_ParsedEndpoint], on_conflict, fail_fast, dry
             "Warning: the flat -s/-o form of convert is deprecated. Use: convert source -p <path> -f <format> destination -p <path> -f <format>",
             err=True,
         )
-        _convert_flat(ctx, no_preview, **kwargs)
+        _convert_flat(ctx, no_preview, overwrite=overwrite, **kwargs)
         return
     if not parsed:
         click.echo(ctx.get_help())
@@ -267,7 +268,7 @@ def _run_convert(ctx, parsed: list[_ParsedEndpoint], on_conflict, fail_fast, dry
 
     sources = [item for item in parsed if item.role == "source"]
     destinations = [item for item in parsed if item.role == "destination"]
-    _convert_chained(ctx, sources, destinations, OnConflict(on_conflict), fail_fast, dry_run, no_preview)
+    _convert_chained(ctx, sources, destinations, OnConflict(on_conflict), fail_fast, dry_run, no_preview, overwrite)
 
 
 def _flat_options_given(ctx: click.Context) -> list[str]:
@@ -292,6 +293,7 @@ def _convert_flat(
     output_format="flync",
     source_config_file=None,
     destination_config_file=None,
+    overwrite: bool = False,
     **kwargs,
 ) -> None:
     """Run the deprecated flat one-to-one form.
@@ -329,6 +331,8 @@ def _convert_flat(
 
     source_config = _cli_config(source_format, source, source_config_file, src_fields)
     destination_config = _cli_config(output_format, output, destination_config_file, dst_fields)
+    if overwrite:
+        destination_config = destination_config.model_copy(update={"overwrite": True})
 
     from flync_converter import convert as convert_func
 
@@ -350,6 +354,7 @@ def _convert_chained(
     fail_fast: bool,
     dry_run: bool,
     no_preview: bool,
+    overwrite: bool,
 ) -> None:
     """Run the parsed ``source`` / ``destination`` subcommands through :func:`flync_converter.convert_request`.
 
@@ -371,9 +376,17 @@ def _convert_chained(
         return _cli_config(endpoint.converter_type, endpoint.path, item.config_file, endpoint.options)
 
     try:
+        output_configs = [_config(destination) for destination in destinations]
+        if overwrite:
+            output_configs = [
+                config.model_copy(update={"overwrite": True}) if isinstance(config, ConverterConfig) else config for config in output_configs
+            ]
         request = ConversionRequest(
             sources=[ConversionSource(path=s.endpoint.path, converter_type=s.endpoint.converter_type, config=_config(s)) for s in sources],
-            outputs=[ConversionOutput(path=d.endpoint.path, converter_type=d.endpoint.converter_type, config=_config(d)) for d in destinations],
+            outputs=[
+                ConversionOutput(path=destination.endpoint.path, converter_type=destination.endpoint.converter_type, config=config)
+                for destination, config in zip(destinations, output_configs)
+            ],
             on_conflict=on_conflict,
             fail_fast=fail_fast,
         )

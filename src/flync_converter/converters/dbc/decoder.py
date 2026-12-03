@@ -4,6 +4,7 @@ import hashlib
 import importlib.metadata
 import logging
 from collections import defaultdict
+from pathlib import Path
 from typing import Dict, List, Literal, Optional, Tuple, cast
 
 from cantools.database.can.message import Message
@@ -21,7 +22,7 @@ from flync.model.flync_4_ecu.controller import Controller
 from flync.model.flync_4_ecu.ecu import ECU
 from flync.model.flync_4_metadata.metadata import BaseVersion, ECUMetadata, EmbeddedMetadata, SystemMetadata
 from flync.model.flync_4_signal import MultiplexedPDU, SignalInstance, StandardPDU
-from flync.model.flync_4_signal.frame import CANFDFrame, CANFrame, J1939Frame
+from flync.model.flync_4_signal.frame import CANFDFrame, CANFrame, FrameCyclicTiming, FrameTransmissionTiming, J1939Frame
 from flync.model.flync_4_signal.pdu import MuxGroup, PDUInstance
 from flync.model.flync_4_signal.signal import Signal as FLYNCSignal
 from flync.model.flync_4_signal.signal import SignalDataType
@@ -30,6 +31,7 @@ from flync.model.flync_4_signal.value_encoding import TextEntry, TextTable
 from ...base.converter_report import INACTIVE_REPORT, ConverterReport
 from .dbc_config import DbcConverterConfig
 from .loading import _fd_baud_rate, _nominal_baud_rate, is_j1939_database
+from .preservation import archive_database, archive_extensions, node_comment_extensions
 
 logger = logging.getLogger(__name__)
 
@@ -136,7 +138,7 @@ def _in_range_choices(
     item = item or s.name
     if data_type.is_complex_datattype():
         logger.warning("Value table dropped for bytearray signal '%s'", s.name)
-        report.unsupported(f"{item}.value_table", reason="bytearray signals have no value table in FLYNC")
+        report.unsupported(f"{item}.value_table", reason="archival-only: bytearray signals have no native value table in FLYNC")
         return None
     if s.is_signed:
         lo, hi = -(1 << (s.length - 1)), (1 << (s.length - 1)) - 1
@@ -151,7 +153,10 @@ def _in_range_choices(
             hi,
             sorted(dropped),
         )
-        report.skipped(f"{item}.value_table", reason=f"entries {sorted(dropped)} outside the bit range [{lo}, {hi}]")
+        report.unsupported(
+            f"{item}.value_table",
+            reason=f"archival-only: entries {sorted(dropped)} outside the bit range [{lo}, {hi}]; not mapped or reinterpreted",
+        )
     return {value: label for value, label in s.choices.items() if lo <= int(value) <= hi}
 
 
@@ -186,8 +191,9 @@ def _build_sub_pdu(
     """
     if not sig_list:
         return None, None
-    base = min(s.start for s in sig_list)
     instances = [_to_flync_signal_instance(s, report, where) for s in sig_list]
+    # Motorola DBC starts use sawtooth numbering; rebase in normalized FLYNC coordinates.
+    base = min(si.bit_position or 0 for si in instances)
     for si in instances:
         si.bit_position = (si.bit_position or 0) - base
     footprint = max((si.bit_position or 0) + si.signal.bit_length for si in instances)
@@ -241,6 +247,16 @@ def _build_mux_placements(
     return placements
 
 
+def _validate_multiplexing(message: Message, where: str) -> None:
+    """Reject selector layouts that cannot be represented by one native selector."""
+    selectors = [signal for signal in message.signals or [] if signal.is_multiplexer]
+    if len(selectors) > 1 or any(signal.multiplexer_signal for signal in selectors):
+        raise ValueError(
+            f"{where}: nested/extended multiplexing with multiple selectors or a dependent selector cannot be represented; "
+            "use a single independent multiplexer per message"
+        )
+
+
 def _build_pdu_for_message(
     message: Message, prefix: str, report: ConverterReport = INACTIVE_REPORT
 ) -> Tuple[StandardPDU | MultiplexedPDU, List[StandardPDU | MultiplexedPDU]]:
@@ -252,6 +268,7 @@ def _build_pdu_for_message(
     :class:`StandardPDU` instances (returned in the second tuple element so the
     caller can register them).
     """
+    _validate_multiplexing(message, f"{prefix}.{message.name}")
     signals = list(message.signals or [])
     selector = next((s for s in signals if s.is_multiplexer), None)
 
@@ -319,7 +336,48 @@ def _j1939_frame_fields(message: Message) -> dict:
     }
 
 
-def _to_flync_frame(message: Message, pdu_name: str, is_j1939: bool = False, length: Optional[int] = None):
+def _message_attribute(message: Message, name: str):
+    """Resolve an applied message attribute before its definition default, retaining zero."""
+    specifics = message.dbc
+    if specifics:
+        attribute = specifics.attributes.get(name)
+        if attribute is not None:
+            value = attribute.value
+            definition = attribute.definition
+            if definition.choices and isinstance(value, int) and 0 <= value < len(definition.choices):
+                return definition.choices[value]
+            return value
+        definition = specifics.attribute_definitions.get(name)
+        if definition is not None and definition.default_value is not None:
+            return definition.default_value
+    return message.cycle_time if name == "GenMsgCycleTime" else message.send_type
+
+
+def _message_timing(message: Message, report: ConverterReport, where: str) -> Optional[FrameTransmissionTiming]:
+    """Map only unconditional positive cycles; leave other timing archival-only."""
+    cycle = _message_attribute(message, "GenMsgCycleTime")
+    send_type = _message_attribute(message, "GenMsgSendType")
+    if send_type is not None and send_type != "Cyclic":
+        report.unsupported(
+            f"{where}.conditional_timing",
+            reason=f"archival-only: send type {send_type!r}, cycle {cycle!r} ms is not an unconditional Cyclic schedule",
+        )
+        return None
+    if isinstance(cycle, (int, float)) and not isinstance(cycle, bool) and cycle > 0:
+        return FrameTransmissionTiming(cyclic_timings=[FrameCyclicTiming(cycle=cycle / 1000)])
+    if cycle is not None:
+        report.unsupported(f"{where}.timing", reason=f"archival-only: cycle {cycle!r} ms has no positive native cyclic timing")
+    return None
+
+
+def _to_flync_frame(
+    message: Message,
+    pdu_name: str,
+    is_j1939: bool = False,
+    length: Optional[int] = None,
+    report: ConverterReport = INACTIVE_REPORT,
+    where: str = "",
+):
     """Convert a cantools Message into a FLYNC CAN/CAN-FD/J1939 frame referencing ``pdu_name``.
 
     For J1939, ``length`` carries the PDU payload length: an ordinary parameter
@@ -328,8 +386,10 @@ def _to_flync_frame(message: Message, pdu_name: str, is_j1939: bool = False, len
     """
     packed = [PDUInstance(pdu_ref=pdu_name, bit_position=0)]
     description = _comment_text(message.comment)
+    timing = _message_timing(message, report, where or message.name)
     if is_j1939:
         return J1939Frame(
+            timing=timing,
             name=message.name,
             length=length if length is not None else 8,
             description=description,
@@ -339,6 +399,7 @@ def _to_flync_frame(message: Message, pdu_name: str, is_j1939: bool = False, len
     id_format: Literal["standard_11bit", "extended_29bit"] = "extended_29bit" if message.is_extended_frame else "standard_11bit"
     if message.is_fd:
         return CANFDFrame(
+            timing=timing,
             name=message.name,
             length=message.length,
             can_id=message.frame_id,
@@ -348,6 +409,7 @@ def _to_flync_frame(message: Message, pdu_name: str, is_j1939: bool = False, len
             type="can_fd",
         )
     return CANFrame(
+        timing=timing,
         name=message.name,
         length=message.length,
         can_id=message.frame_id,
@@ -359,14 +421,14 @@ def _to_flync_frame(message: Message, pdu_name: str, is_j1939: bool = False, len
 
 
 def _flync_version() -> str:
-    """Return a valid semver for generated metadata (installed flync version when parseable)."""
+    """Return the installed PEP 440 version, or an explicit unknown version if metadata is missing."""
     try:
         version = importlib.metadata.version("flync")
-        # ensure it parses as semver; fall back otherwise
-        BaseVersion(version=version)
-        return version
-    except Exception:
+    except importlib.metadata.PackageNotFoundError:
+        logger.warning("Cannot determine installed FLYNC version; generated metadata will use 0.0.0.")
         return "0.0.0"
+    BaseVersion(version_schema="pep440", version=version)
+    return version
 
 
 def _register_frame_participants(
@@ -401,7 +463,7 @@ def _build_and_validate_message(
     for this message by the caller instead of failing the whole conversion.
     """
     pdu, extra = _build_pdu_for_message(message, bus_name, report)
-    frame = _to_flync_frame(message, pdu.name, is_j1939=is_j1939, length=pdu.length)
+    frame = _to_flync_frame(message, pdu.name, is_j1939=is_j1939, length=pdu.length, report=report, where=f"{bus_name}.{message.name}")
     tmp_bus = CANBus(
         name=bus_name,
         baud_rate=cast(CANBaudRate, baud_rate),
@@ -475,6 +537,43 @@ def _decode_one_database(
     return is_j1939
 
 
+def _validate_decode_databases(dbc_files) -> None:
+    """Reject protocol and participant combinations that the current synthesis loses."""
+    j1939_paths = []
+    other_paths = []
+    for db, path in dbc_files:
+        bus_name = Path(path).stem
+        protocols = {message.protocol == "j1939" for message in db.messages}
+        if protocols == {False, True}:
+            raise ValueError(
+                f"{bus_name}: mixed J1939 and non-J1939 messages cannot be represented on one FLYNC bus; "
+                "split the messages into separate protocol-specific databases and convert separately"
+            )
+        for message in db.messages:
+            _validate_multiplexing(message, f"{bus_name}.{message.name}")
+            if message.protocol == "j1939":
+                real_senders = sorted(sender for sender in message.senders or [] if sender != "Vector__XXX")
+                if real_senders:
+                    raise ValueError(
+                        f"{bus_name}.{message.name}: J1939 senders {real_senders!r} cannot be preserved by the current "
+                        "Vector__XXX sender synthesis; use a converter with per-node J1939 sender mapping"
+                    )
+        if True in protocols:
+            j1939_paths.append(bus_name)
+        elif db.messages or db.nodes:
+            other_paths.append(bus_name)
+    if j1939_paths and other_paths:
+        raise ValueError(
+            "Mixed J1939 and non-J1939 databases cannot be decoded together: current J1939 synthesis would attach "
+            "non-J1939 nodes to J1939 buses; convert each protocol separately"
+        )
+    if len(j1939_paths) > 1:
+        raise ValueError(
+            "Multiple J1939 buses cannot be decoded together: current synthesis would duplicate Vector__XXX and "
+            "attach nodes to every bus; convert one J1939 database at a time"
+        )
+
+
 def decode_dbc_files(dbc_files, config: Optional[DbcConverterConfig] = None, report: ConverterReport = INACTIVE_REPORT) -> FLYNCModel:
     """Build and validate a FLYNCModel from loaded ``(Database, Path)`` tuples.
 
@@ -495,6 +594,8 @@ def decode_dbc_files(dbc_files, config: Optional[DbcConverterConfig] = None, rep
         onto a single synthesized J1939 node per bus.
     """
     config = config or DbcConverterConfig(config_path="")
+    dbc_files = list(dbc_files)
+    _validate_decode_databases(dbc_files)
 
     pdus: List[StandardPDU | MultiplexedPDU] = []
     buses: List[CANBus] = []
@@ -503,8 +604,11 @@ def decode_dbc_files(dbc_files, config: Optional[DbcConverterConfig] = None, rep
     declared_nodes: set = set()
     j1939_nodes: List[Tuple[str, str]] = []
     any_j1939 = False
+    archives = []
 
     for db, path in dbc_files:
+        path = Path(path)
+        archives.append(archive_database(db, path, report))
         any_j1939 = (
             _decode_one_database(
                 db,
@@ -521,16 +625,27 @@ def decode_dbc_files(dbc_files, config: Optional[DbcConverterConfig] = None, rep
             or any_j1939
         )
 
-    ecus = _to_flync_ecus(frame_senders, frame_receivers, None if any_j1939 else declared_nodes, report)
+    ecus = _to_flync_ecus(
+        frame_senders,
+        frame_receivers,
+        None if any_j1939 else declared_nodes,
+        report,
+        {bus.name for bus in buses} if not any_j1939 else None,
+    )
     ecus.extend(_to_j1939_ecus(j1939_nodes, declared_nodes if any_j1939 else None))
+    for ecu in ecus:
+        comments = node_comment_extensions(archives, ecu.name)
+        if comments:
+            ecu.ecu_metadata.extensions = {**(ecu.ecu_metadata.extensions or {}), **comments}
     version = _flync_version()
 
     return FLYNCModel(
         metadata=SystemMetadata(
             type="system",
             author="dbc-converter",
-            compatible_flync_version=BaseVersion(version=version),
-            release=BaseVersion(version=version),
+            compatible_flync_version=BaseVersion(version_schema="pep440", version=version),
+            release=BaseVersion(version_schema="pep440", version=version),
+            extensions=archive_extensions(archives),
         ),
         communication=FLYNCCommunicationConfig(
             channels=FLYNCChannelConfig(
@@ -547,6 +662,7 @@ def _to_flync_ecus(
     frame_receivers: Dict[Tuple[str, str, int], set],
     declared_nodes: Optional[set] = None,
     report: ConverterReport = INACTIVE_REPORT,
+    bus_names: Optional[set[str]] = None,
 ) -> List[ECU]:
     """Synthesize one ECU per DBC node with a single CAN controller and per-bus interfaces.
 
@@ -565,6 +681,10 @@ def _to_flync_ecus(
     node_names = set(membership)
     if declared_nodes:
         node_names |= declared_nodes
+    if bus_names:
+        for node in declared_nodes or ():
+            for bus in bus_names:
+                membership[node][bus]
 
     version = _flync_version()
     ecus = []
@@ -593,7 +713,7 @@ def _to_flync_ecus(
             controller_metadata=EmbeddedMetadata(
                 type="embedded",
                 author="dbc-converter",
-                compatible_flync_version=BaseVersion(version=version),
+                compatible_flync_version=BaseVersion(version_schema="pep440", version=version),
                 target_system="DBC",
             ),
             can_interfaces=can_interfaces,
@@ -605,7 +725,7 @@ def _to_flync_ecus(
                 ecu_metadata=ECUMetadata(
                     type="ecu",
                     author="dbc-converter",
-                    compatible_flync_version=BaseVersion(version=version),
+                    compatible_flync_version=BaseVersion(version_schema="pep440", version=version),
                 ),
             )
         )
@@ -685,7 +805,7 @@ def _j1939_receiver_ecu(name: str, version, can_interfaces) -> ECU:
                 controller_metadata=EmbeddedMetadata(
                     type="embedded",
                     author="dbc-converter",
-                    compatible_flync_version=BaseVersion(version=version),
+                    compatible_flync_version=BaseVersion(version_schema="pep440", version=version),
                     target_system="DBC",
                 ),
                 can_interfaces=can_interfaces,
@@ -694,6 +814,6 @@ def _j1939_receiver_ecu(name: str, version, can_interfaces) -> ECU:
         ecu_metadata=ECUMetadata(
             type="ecu",
             author="dbc-converter",
-            compatible_flync_version=BaseVersion(version=version),
+            compatible_flync_version=BaseVersion(version_schema="pep440", version=version),
         ),
     )

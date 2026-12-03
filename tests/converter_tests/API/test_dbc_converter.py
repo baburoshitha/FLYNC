@@ -78,10 +78,10 @@ BS_:
 
 BU_: CABS1
 
-BO_ 2565866750 EEC1: 8 CABS1
+BO_ 2565866750 EEC1: 8 Vector__XXX
  SG_ EngSpeed : 24|16@1+ (0.125,0) [0|8031.875] "rpm" CABS1
 
-BO_ 2353070078 CABS: 8 CABS1
+BO_ 2353070078 CABS: 8 Vector__XXX
  SG_ CabsId : 0|8@1+ (1,0) [0|255] "" CABS1
 
 BA_DEF_ BO_ "VFrameFormat" ENUM "StandardCAN","ExtendedCAN","reserved","J1939PG";
@@ -520,6 +520,22 @@ class TestBuildCanMessages:
 
 
 class TestJ1939:
+    def test_rejects_real_j1939_sender_before_decoding(self, tmp_path):
+        content = _J1939_DBC.replace("EEC1: 8 Vector__XXX", "EEC1: 8 CABS1")
+        path = _write_dbc(tmp_path, "bus.dbc", content)
+
+        with pytest.raises(ValueError, match="J1939 senders \\[.*CABS1.*cannot be preserved"):
+            decode_dbc_files(load_dbc_files(str(path)))
+
+    def test_rejects_multiple_j1939_databases_before_decoding(self, tmp_path):
+        first = tmp_path / "first.dbc"
+        second = tmp_path / "second.dbc"
+        first.write_text(_J1939_DBC, encoding="utf-8")
+        second.write_text(_J1939_DBC.replace("CABS1", "OTHER"), encoding="utf-8")
+
+        with pytest.raises(ValueError, match="Multiple J1939 buses cannot be decoded together"):
+            decode_dbc_files(load_dbc_files(str(tmp_path)))
+
     def test_decode_detects_j1939_and_builds_j1939_frames(self, tmp_path):
         _write_dbc(tmp_path, "J1939Bus.dbc", _J1939_DBC)
         model = decode_dbc_files(load_dbc_files(str(tmp_path)))
@@ -627,6 +643,18 @@ class TestWriteDbcFiles:
 
 
 class TestLoadDbcFiles:
+    def test_missing_source_raises(self, tmp_path):
+        with pytest.raises(FileNotFoundError):
+            load_dbc_files(str(tmp_path / "missing.dbc"))
+
+    def test_loaded_db_has_source_snapshot(self, tmp_path):
+        source = tmp_path / "snapshot.dbc"
+        source.write_bytes(b"original bytes\r\n")
+        mock_db = MagicMock()
+        with patch("cantools.database.load_file", return_value=mock_db):
+            result = load_dbc_files(str(source))
+        assert result[0][0]._flync_dbc_source == b"original bytes\r\n"
+
     def test_empty_directory(self, tmp_path):
         assert load_dbc_files(str(tmp_path)) == []
 
@@ -875,6 +903,86 @@ class TestDecodeDbcFiles:
 
 
 class TestBuildPduForMessage:
+    @pytest.mark.parametrize(
+        "cycle,send_type,expected_cycle",
+        [(100, "Cyclic", 0.1), (0, "Cyclic", None), (100, "Event", None)],
+    )
+    def test_frame_timing_maps_only_positive_cyclic_schedule(self, cycle, send_type, expected_cycle):
+        from cantools.database.can import Message
+
+        from flync_converter.base.converter_report import ConverterReport
+
+        message = Message(frame_id=1, name="Timed", length=8, signals=[])
+        message.cycle_time = cycle
+        message.send_type = send_type
+        report = ConverterReport()
+
+        frame = _to_flync_frame(message, "TimedPDU", report=report, where="Bus.Timed")
+
+        if expected_cycle is None:
+            assert frame.timing is None
+        else:
+            assert frame.timing.cyclic_timings[0].cycle == expected_cycle
+        if send_type != "Cyclic":
+            assert report._unsupported[0]["item"] == "Bus.Timed.conditional_timing"
+
+    def test_dbc_decode_archives_original_source_bytes(self, tmp_path):
+        import base64
+        import hashlib
+        import json
+
+        path = _write_dbc(tmp_path, "archive.dbc", _BUS_A_DBC)
+        model = decode_dbc_files(load_dbc_files(str(path)))
+        archive = json.loads(model.metadata.extensions["dbc.source_archive"])["sources"][0]
+        source = path.read_bytes()
+
+        assert archive["filename"] == path.name
+        assert archive["fidelity"] == "original_bytes"
+        assert base64.b64decode(archive["source_base64"]) == source
+        assert archive["sha256"] == hashlib.sha256(source).hexdigest()
+        assert "node_message_relations" in archive["index"]
+
+    @pytest.mark.parametrize(
+        "byte_order,static_start,mux_start,bit_length,static_base,mux_base",
+        [
+            pytest.param("big_endian", 15, 31, 8, 8, 24, id="motorola-byte-aligned"),
+            pytest.param("big_endian", 11, 27, 4, 12, 28, id="motorola-nibble-aligned"),
+            pytest.param("little_endian", 8, 24, 8, 8, 24, id="intel-byte-aligned"),
+        ],
+    )
+    def test_static_and_mux_groups_rebase_normalized_positions(
+        self, tmp_path, byte_order, static_start, mux_start, bit_length, static_base, mux_base
+    ):
+        from cantools.database.can import Database, Message, Signal
+
+        message = Message(
+            frame_id=256,
+            name="Grouped",
+            length=8,
+            senders=["NODE1"],
+            signals=[
+                Signal("Selector", 0, 8, is_multiplexer=True),
+                Signal("Static", static_start, bit_length, byte_order=byte_order, receivers=["NODE2"]),
+                Signal(
+                    "Data", mux_start, bit_length, byte_order=byte_order, multiplexer_signal="Selector", multiplexer_ids=[0], receivers=["NODE2"]
+                ),
+            ],
+        )
+
+        pdu, extra = _build_pdu_for_message(message, "Bus")
+
+        assert pdu.static_group[0].bit_position == static_base
+        assert pdu.mux_groups[0].pdu.bit_position == mux_base
+        endianness = "BE" if byte_order == "big_endian" else "LE"
+        assert [(group.length, group.signals[0].bit_position, group.signals[0].endianness) for group in extra] == [
+            (1, 0, endianness),
+            (1, 0, endianness),
+        ]
+        _write_dbc(tmp_path, "Bus.dbc", Database(messages=[message]).as_dbc_string())
+        model = decode_dbc_files(load_dbc_files(str(tmp_path)))
+        assert len(model.communication.channels.can_buses[0].frames) == 1
+        assert len(model.communication.channels.pdus) == 3
+
     def test_standard_message_no_aux_pdus(self):
         msg = MagicMock()
         msg.name = "Foo"
@@ -978,6 +1086,33 @@ class TestBuildPduForMessage:
         result = _to_flync_signal_instance(signal)
 
         assert result.bit_position == expected
+
+
+@pytest.mark.parametrize("version", ["0.14.0", "0.16.0.dev3+abc123", "0.0.0.post20+07e3a84"])
+@pytest.mark.parametrize("content", [_BUS_A_DBC, _J1939_DBC], ids=["can", "j1939"])
+def test_generated_metadata_preserves_installed_pep440_version(tmp_path, version, content):
+    _write_dbc(tmp_path, "Bus.dbc", content)
+    with patch("flync_converter.converters.dbc.decoder.importlib.metadata.version", return_value=version):
+        model = decode_dbc_files(load_dbc_files(str(tmp_path)))
+
+    versions = [model.metadata.release, model.metadata.compatible_flync_version]
+    assert model.ecus
+    for ecu in model.ecus:
+        versions.append(ecu.ecu_metadata.compatible_flync_version)
+        versions.extend(controller.controller_metadata.compatible_flync_version for controller in ecu.controllers)
+    assert all(value.version_schema == "pep440" and str(value.version) == version for value in versions)
+
+
+def test_missing_installed_version_is_reported(tmp_path, caplog):
+    from importlib.metadata import PackageNotFoundError
+
+    _write_dbc(tmp_path, "Bus.dbc", _BUS_A_DBC)
+    with patch("flync_converter.converters.dbc.decoder.importlib.metadata.version", side_effect=PackageNotFoundError("flync")):
+        model = decode_dbc_files(load_dbc_files(str(tmp_path)))
+
+    assert str(model.metadata.release.version) == "0.0.0"
+    assert model.metadata.release.version_schema == "pep440"
+    assert "Cannot determine installed FLYNC version" in caplog.text
 
 
 class TestRoundTrip:

@@ -1,5 +1,8 @@
 """Tests for flync_converter.model_merger: the merge rules and merges of real models."""
 
+import base64
+import hashlib
+import json
 import logging
 
 import pytest
@@ -152,6 +155,39 @@ def _decode_dbc(folder, name, content):
 
 def _can_interfaces(ecu):
     return [interface.name for controller in ecu.controllers for interface in controller.can_interfaces]
+
+
+def test_dbc_archives_union_and_validate_hashes():
+    source_a = b'VERSION "A"\n'
+    source_b = b'VERSION "B"\n'
+
+    def archive(source: bytes, filename: str) -> str:
+        return json.dumps(
+            {
+                "version": 1,
+                "sources": [
+                    {
+                        "filename": filename,
+                        "source_base64": base64.b64encode(source).decode("ascii"),
+                        "sha256": hashlib.sha256(source).hexdigest(),
+                    }
+                ],
+            }
+        )
+
+    merged, conflicts = _merge(
+        {"metadata": {"extensions": {"dbc.source_archive": archive(source_a, "a.dbc")}}},
+        {"metadata": {"extensions": {"dbc.source_archive": archive(source_b, "b.dbc")}}},
+    )
+
+    assert conflicts == []
+    document = json.loads(merged["metadata"]["extensions"]["dbc.source_archive"])
+    assert [entry["filename"] for entry in document["sources"]] == ["a.dbc", "b.dbc"]
+    with pytest.raises(ValueError, match="integrity check failed"):
+        _merge(
+            {"metadata": {"extensions": {"dbc.source_archive": archive(source_a, "a.dbc")}}},
+            {"metadata": {"extensions": {"dbc.source_archive": archive(source_b, "b.dbc").replace(hashlib.sha256(source_b).hexdigest(), "0" * 64)}}},
+        )
 
 
 def test_empty_input_is_rejected():

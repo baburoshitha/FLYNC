@@ -405,7 +405,9 @@ class _WorkspaceLoading(_WorkspaceVariants):
         if OutputStrategy.FOLDER in external.output_structure:
             item_dir = path / external_path
             for sub_item_path in self.__iter_supported_paths(item_dir, dict_element_type):
-                key = sub_item_path.name
+                key = self.name_form_file(sub_item_path) if sub_item_path.is_file() else sub_item_path.name
+                if key in dict_item_value:
+                    raise ValueError(f"Duplicate external dictionary key: {key!r}")
                 dict_item_value[key] = self._load_from_path(
                     sub_item_path,
                     dict_element_type,
@@ -416,21 +418,14 @@ class _WorkspaceLoading(_WorkspaceVariants):
             module_load_info[field_name] = dict_item_value
             return True
         if OutputStrategy.SINGLE_FILE in external.output_structure:
-            new_base_type = base_type_args[1]
-            dict_info: dict = {}
-            self.__handle_generic_types(
-                attribute_type=new_base_type,
-                base_type=get_origin(new_base_type),
-                base_type_args=get_args(new_base_type),
-                external=external,
-                path=path,
-                external_path=external_path,
-                module_load_info=dict_info,
-                field_name=field_name,
-                storage_key=field_name,
-                current_object_paths=current_object_paths,
-            )
-            module_load_info.update(dict_info)
+            file_path = path / external_path
+            if OutputStrategy.OMMIT_ROOT in external.output_structure:
+                self._append_to_info_dict(file_path, module_load_info, external.output_structure, field_name)
+            else:
+                dict_info: dict = {}
+                self._append_to_info_dict(file_path, dict_info)
+                if field_name in dict_info:
+                    module_load_info[field_name] = dict_info[field_name]
             return True
         return False
 

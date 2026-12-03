@@ -74,6 +74,26 @@ def _endpoints(endpoints):
     return [(str(endpoint.path), endpoint.converter_type) for endpoint in endpoints]
 
 
+def test_overwrite_flag_sets_destination_config(runner):
+    result, request = _invoke(
+        runner,
+        "--overwrite",
+        "source",
+        "-p",
+        "in",
+        "-f",
+        "flync",
+        "destination",
+        "-p",
+        "out",
+        "-f",
+        "flync",
+    )
+
+    assert result.exit_code == 0, result.output
+    assert request.outputs[0].config.overwrite is True
+
+
 def test_one_to_one_builds_a_request(runner):
     result, request = _invoke(runner, "source", "-p", "in", "-f", "flync", "destination", "-p", "out.json", "-f", "json")
     assert result.exit_code == 0, result.output
