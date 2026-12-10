@@ -13,6 +13,12 @@ Release Notes
 Release 0.16
 ------------
 
+DBC value tables preserve raw-value semantics
+''''''''''''''''''''''''''''''''''''''''''''
+
+DBC conversion preserves sparse value tables without adding labels absent from the source. Signed one-bit signals
+accept raw values -1 and 0; out-of-range value-table entries are dropped and reported without discarding the message.
+
 Apps are no longer experimental
 '''''''''''''''''''''''''''''''
 

@@ -8,6 +8,7 @@ from typing import Dict, List, Literal, Optional, Tuple, cast
 
 from cantools.database.can.message import Message
 from cantools.database.can.signal import Signal
+from cantools.database.namedsignalvalue import NamedSignalValue
 from cantools.database.utils import start_bit
 from cantools.j1939 import frame_id_unpack
 from pydantic import ValidationError
@@ -136,7 +137,7 @@ def _to_flync_signal(s: Signal, report: ConverterReport = INACTIVE_REPORT, where
 
 def _in_range_choices(
     s: Signal, data_type: SignalDataType, report: ConverterReport = INACTIVE_REPORT, item: str = ""
-) -> Optional[Dict[int, object]]:
+) -> Optional[dict[int, str | NamedSignalValue]]:
     """Return ``s.choices`` filtered to entries representable by the FLYNC signal.
 
     Complex types (``bytearray``) have no text-table encoding, and raw values

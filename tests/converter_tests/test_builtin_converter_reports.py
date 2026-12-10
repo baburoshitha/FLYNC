@@ -1,6 +1,7 @@
 """Tests for the report data the built-in converters record."""
 
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -10,7 +11,7 @@ from flync.core.utils import yaml_io
 from flync.model.flync_4_signal.signal import SignalDataType
 from flync_converter.base import ConverterConfig, ConverterReport
 from flync_converter.converters.dbc import DbcConverter, DbcConverterConfig, decode_dbc_files, load_dbc_files, write_dbc_files
-from flync_converter.converters.dbc.decoder import _in_range_choices
+from flync_converter.converters.dbc.decoder import _in_range_choices, _to_flync_signal_instance
 from flync_converter.converters.flync_converter import log_workspace_diagnostics
 from flync_converter.converters.json_converter import JsonConverter, load_json_files
 from flync_converter.converters.yaml_converter import YamlConverter, load_yaml_files
@@ -164,6 +165,83 @@ def test_dbc_decode_reports_what_flync_cannot_represent(tmp_path):
     }
     assert invented["ports"] == {"NODE1": ["NODE1_can_Bus"], "NODE2": ["NODE2_can_Bus"]}
     assert "review them" in invented["note"]
+
+
+@pytest.mark.parametrize(
+    "length,is_signed,choices,expected",
+    [
+        (1, False, {1: "On"}, {1: "On"}),
+        (1, False, {0: "Off", 1: "On"}, {0: "Off", 1: "On"}),
+        (1, True, {-1: "On", 0: "Off"}, {-1: "On", 0: "Off"}),
+        (1, True, {1: "On"}, {}),
+        (1, True, {-1: "On", 0: "Off", 1: "Invalid"}, {-1: "On", 0: "Off"}),
+        (1, False, {0: "Off"}, {0: "Off"}),
+        (2, False, {1: "On"}, {1: "On"}),
+    ],
+)
+def test_dbc_value_table_preserves_representable_entries(length, is_signed, choices, expected):
+    signal = Signal(name="Mode", start=0, length=length, is_signed=is_signed)
+    signal.choices = choices
+
+    assert _in_range_choices(signal, SignalDataType.INT8 if is_signed else SignalDataType.UINT8) == expected
+
+
+@pytest.mark.parametrize(
+    "sign,value_table,expected,skipped",
+    [
+        ("+", '1 "On"', {1: "On"}, False),
+        ("-", '-1 "On" 0 "Off"', {-1: "On", 0: "Off"}, False),
+        ("-", '-1 "On" 0 "Off" 1 "Invalid"', {-1: "On", 0: "Off"}, True),
+        ("-", '1 "Invalid"', {}, True),
+    ],
+)
+def test_dbc_one_bit_value_table_round_trip(tmp_path: Path, sign: str, value_table: str, expected: dict[int, str], skipped: bool) -> None:
+    dbc = tmp_path / "in" / "Bus.dbc"
+    _write(
+        dbc,
+        'VERSION ""\nNS_ :\nBS_:\nBU_: NODE1 NODE2\n'
+        f'BO_ 256 Msg: 1 NODE1\n SG_ Mode : 0|1@1{sign} (2,10) [0|0] "" NODE2\n'
+        f"VAL_ 256 Mode {value_table} ;\n",
+    )
+    report = ConverterReport()
+
+    model = decode_dbc_files(load_dbc_files(dbc), report=report)
+
+    assert len(model.communication.channels.can_buses[0].frames) == 1
+    assert len(model.communication.channels.pdus) == 1
+    signal = model.communication.channels.pdus[0].signals[0].signal
+    assert signal.bit_length == 1
+    assert signal.data_type == (SignalDataType.INT8 if sign == "-" else SignalDataType.UINT8)
+    assert (signal.factor, signal.offset) == (2, 10)
+    entries = signal.value_encoding.entries if signal.value_encoding is not None else []
+    assert {entry.from_value: entry.label for entry in entries} == expected
+    mapping = report.as_mapping()
+    assert "unsupported" not in mapping
+    assert mapping.get("skipped", []) == (
+        [{"item": "Bus.Msg.Mode.value_table", "reason": "entries [1] outside the bit range [-1, 0]"}] if skipped else []
+    )
+
+    written = write_dbc_files(model, str(tmp_path / "out"))
+    exported, _ = load_dbc_files(written[0])[0]
+    exported_signal = exported.messages[0].signals[0]
+    assert {value: str(label) for value, label in (exported_signal.choices or {}).items()} == expected
+    assert exported_signal.is_signed == (sign == "-")
+    assert exported_signal.byte_order == "little_endian"
+    assert exported.messages[0].decode(bytes([1]), decode_choices=False)["Mode"] == (8 if sign == "-" else 12)
+
+
+@pytest.mark.parametrize("byte_order,position", [("big_endian", 7), ("little_endian", 0)])
+def test_dbc_signed_one_bit_decode_preserves_byte_order_and_raw_choices(byte_order: str, position: int) -> None:
+    signal = Signal(name="Mode", start=0, length=1, is_signed=True, byte_order=byte_order)
+    signal.choices = {-1: "On", 0: "Off", 1: "Invalid"}
+    report = ConverterReport()
+
+    instance = _to_flync_signal_instance(signal, report, "Bus.Msg")
+
+    assert instance.bit_position == position
+    assert instance.endianness == ("BE" if byte_order == "big_endian" else "LE")
+    assert {entry.from_value: entry.label for entry in instance.signal.value_encoding.entries} == {-1: "On", 0: "Off"}
+    assert report.as_mapping() == {"skipped": [{"item": "Bus.Msg.Mode.value_table", "reason": "entries [1] outside the bit range [-1, 0]"}]}
 
 
 def test_dbc_value_table_of_bytearray_signal_is_unsupported():
